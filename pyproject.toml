@@ -1,24 +1,24 @@
 [project]
 name = "cfapyx"
-version = "2026.11.13"
+version = "2026.12.11"
 description = "The pure-Python implementation of the CF Aggregation conventions, including the Xarray engine to enable reading CFA-netCDF files."
 authors = [
     {name = "Daniel Westwood",email = "daniel.westwood@stfc.ac.uk"}
 ]
 license = {text = "BSD 3"}
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11,<4"
 dependencies = [
     "xarray (>=2025.11.0)",
     "numpy (>=2.0.0)",
     "dask (>=2025.3.0)",
     "netCDF4 (>=1.7.2)",
-    "pyfive (>=1.1.2,<2.0.0)",
-    "cftime (>=1.6.5,<2.0.0)",
-    "pint (>=0.25.3,<0.26.0)",
-    "requests (>=2.34.2,<3.0.0)",
-    "aiohttp (>=3.14.3,<4.0.0)",
-    "certifi (>=2026.10.18,<2027.0.0)",
+    "pyfive (>=1.1.2)",
+    "cftime (>=1.6.5)",
+    "pint (>=0.25.3)",
+    "requests (>=2.34.2)",
+    "aiohttp (>=3.14.3)",
+    "certifi (>=2026.10.18)",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -34,6 +34,11 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
+
+[tool.poetry]
+packages = [{ include = "cfapyx" }]
+exclude = ["cfapyx/tests"]
+include = [{ path = "cfapyx/tests", format = "sdist" }]
 
 [tool.poetry.group.dev.dependencies]
 poetry = "^2"

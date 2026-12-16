@@ -5,7 +5,12 @@ import fsspec
 import netCDF4
 import numpy as np
 import pyfive
-from dask.utils import SerializableLock
+from xarray.backends.locks import (
+    HDF5_LOCK,
+    NETCDFC_LOCK,
+    SerializableLock,
+    combine_locks,
+)
 
 from cfapyx.utils import logstream
 
@@ -14,7 +19,9 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logstream)
 logger.propagate = False
 
-GLOBAL_LOCK = SerializableLock()
+NETCDF4_LOCK = combine_locks([NETCDFC_LOCK, HDF5_LOCK])
+GLOBAL_LOCK = NETCDF4_LOCK
+REMOTE_LOCK = SerializableLock()
 
 # Global filesystem
 fs = fsspec.filesystem("http")
@@ -31,6 +38,7 @@ class NumpyDatasetHandler:
         remote: bool = False,
         max_request_block: int | None = None,
         batch_request_size: int | None = None,
+        lock=None,
     ):
         """
         Wrapper method for opening
@@ -50,18 +58,18 @@ class NumpyDatasetHandler:
         self._array = None
 
         if not remote:
+            active_lock = GLOBAL_LOCK if lock is None else lock
             logger.debug("ENTER" + threading.current_thread().name + filename)
 
-            with GLOBAL_LOCK:
+            with active_lock:
                 self.open_netcdf4()
 
             logger.debug("EXIT" + threading.current_thread().name + filename)
 
-            # NetCDF4 library requires dask single thread scheduling
-
         else:
+            active_lock = REMOTE_LOCK if lock is None else lock
             logger.info("Using pyfive for remote HDF5 file (NetCDF3 not supported)")
-            with GLOBAL_LOCK:
+            with active_lock:
                 self.open_pyfive()
 
     def __array__(self, *args, **kwargs):
@@ -71,24 +79,25 @@ class NumpyDatasetHandler:
     def open_netcdf4(self):
 
         ds = netCDF4.Dataset(self.filename)
+        try:
+            # Apply variable
+            if "/" in self.address:
+                addr = self.address.split("/")
+                group = "/".join(addr[1:-1])
+                varname = addr[-1]
 
-        # Apply variable
-        if "/" in self.address:
-            addr = self.address.split("/")
-            group = "/".join(addr[1:-1])
-            varname = addr[-1]
+                array = ds.groups[group][varname]
+            else:
+                array = ds[self.address]
 
-            array = ds.groups[group][varname]
-        else:
-            array = ds[self.address]
+            if hasattr(array, "units"):
+                self.units = array.units
 
-        if hasattr(array, "units"):
-            self.units = array.units
+            array = array[tuple(self.extents[-1])]
 
-        array = array[tuple(self.extents[-1])]
-
-        var = np.array(array, dtype=self.dtype)
-        ds.close()
+            var = np.array(array, dtype=self.dtype)
+        finally:
+            ds.close()
 
         self._array = var
 
@@ -109,22 +118,24 @@ class NumpyDatasetHandler:
                     "(NetCDF3 not supported)"
                 )
 
-            # Apply variable
-            if "/" in self.address:
-                addr = self.address.split("/")
-                array = ds[addr[1]]
-                for g in addr[2:]:
-                    array = array[g]
-            else:
-                array = ds[self.address]
+            try:
+                # Apply variable
+                if "/" in self.address:
+                    addr = self.address.split("/")
+                    array = ds[addr[1]]
+                    for g in addr[2:]:
+                        array = array[g]
+                else:
+                    array = ds[self.address]
 
-            # Correct handling of units
-            if hasattr(array, "attrs"):
-                if "units" in array.attrs:
-                    self.units = str(np.array(array.attrs.get("units"), dtype=str))
+                # Correct handling of units
+                if hasattr(array, "attrs"):
+                    if "units" in array.attrs:
+                        self.units = str(np.array(array.attrs.get("units"), dtype=str))
 
-            # Apply last extent - concatenated by xarray LazilyIndexedArray
-            var = np.array(array[tuple(self.extents[-1])], dtype=self.dtype)
-            ds.close()
+                # Apply last extent - concatenated by xarray LazilyIndexedArray
+                var = np.array(array[tuple(self.extents[-1])], dtype=self.dtype)
+            finally:
+                ds.close()
 
             self._array = var

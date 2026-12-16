@@ -53,127 +53,126 @@ class CFACreateMixin:
             is_aggregated = False
             logger.info(f"First pass: File {x + 1}/{len(self.files)}")
 
-            ds = self._call_file(file)
+            with self._call_file(file) as ds:
+                if len(file) == 1:
+                    file = file[0]
 
-            if len(file) == 1:
-                file = file[0]
+                all_dims = ds.dimensions.keys()
+                all_vars = ds.variables.keys()
 
-            all_dims = ds.dimensions.keys()
-            all_vars = ds.variables.keys()
+                # Determine if standard aggregation or fragment extension
+                for v in all_vars:
+                    if hasattr(ds[v], "aggregated_dimensions"):
+                        is_aggregated = True
+                        if self.agg_extend is None:
+                            self.agg_extend = True
+                        elif not self.agg_extend:
+                            raise ValueError(
+                                "Mixed file types not allowed. Can only extend"
+                                " fragment sets or aggregation sets."
+                            )
 
-            # Determine if standard aggregation or fragment extension
-            for v in all_vars:
-                if hasattr(ds[v], "aggregated_dimensions"):
-                    is_aggregated = True
-                    if self.agg_extend is None:
-                        self.agg_extend = True
-                    elif not self.agg_extend:
+                coord_variables = []
+                pure_dimensions = []
+                variables = []
+
+                ## Sort dimension/variable types - switch to dict with types?
+                for d in all_dims:
+                    if d in all_vars:
+                        coord_variables.append(d)
+                    else:
+                        pure_dimensions.append(d)
+
+                for v in all_vars:
+                    if v not in all_dims:
+                        variables.append(v)
+
+                if not dim_info:
+                    dim_info = {d: {} for d in all_dims}
+                if not var_info:
+                    var_info = {v: {} for v in variables}
+
+                # Should be consistent across fragments or aggregation files
+                logger.info(f"Coordinate variables: {coord_variables}")
+                logger.info(f"Pure dimensions: {pure_dimensions}")
+                logger.info(f"Variables: {variables}")
+
+                if var_info:
+                    if len(set(variables) ^ set(var_info.keys())) != 0:
                         raise ValueError(
-                            "Mixed file types not allowed. Can only extend"
-                            " fragment sets or aggregation sets."
+                            "Differing numbers of variables across the fragment files "
+                            "is not currently supported."
                         )
 
-            coord_variables = []
-            pure_dimensions = []
-            variables = []
-
-            ## Sort dimension/variable types - switch to dict with types?
-            for d in all_dims:
-                if d in all_vars:
-                    coord_variables.append(d)
-                else:
-                    pure_dimensions.append(d)
-
-            for v in all_vars:
-                if v not in all_dims:
-                    variables.append(v)
-
-            if not dim_info:
-                dim_info = {d: {} for d in all_dims}
-            if not var_info:
-                var_info = {v: {} for v in variables}
-
-            # Should be consistent across fragments or aggregation files
-            logger.info(f"Coordinate variables: {coord_variables}")
-            logger.info(f"Pure dimensions: {pure_dimensions}")
-            logger.info(f"Variables: {variables}")
-
-            if var_info:
-                if len(set(variables) ^ set(var_info.keys())) != 0:
-                    raise ValueError(
-                        "Differing numbers of variables across the fragment files "
-                        "is not currently supported."
-                    )
-
-            ## Accumulate global attributes
-            ncattrs = {}
-            for attr in ds.ncattrs():
-                ncattrs[attr] = ds.getncattr(attr)
-            global_attrs, _, global_concats = self._accumulate_attrs(
-                global_attrs, ncattrs, global_concats
-            )
-
-            ## Accumulate dimension info
-            fcoord = []
-            first_time = x == 0
-            for d in all_dims:
-                if dim_info[d] == {} and not first_time:
-                    raise ValueError(
-                        f'Files contain differing numbers of dimensions. "{d}"'
-                        "appears to not be present in all files."
-                    )
-
-                new_info, arr_components = self._collect_dim_info(
-                    ds,
-                    d,
-                    pure_dimensions,
-                    coord_variables,
-                    agg_dims=agg_dims,
-                    first_time=first_time,
-                    prime_unit=prime_units.get(d, None),
-                    prime_calendar=prime_calendars.get(d, None),
+                ## Accumulate global attributes
+                ncattrs = {}
+                for attr in ds.ncattrs():
+                    ncattrs[attr] = ds.getncattr(attr)
+                global_attrs, _, global_concats = self._accumulate_attrs(
+                    global_attrs, ncattrs, global_concats
                 )
 
-                if new_info["type"] == "coord":
-                    # Only coordinate dimensions can have attributes
-                    dim_info = self._update_info(ds[d], dim_info, new_info)
-                    if is_aggregated:
-                        if "sizes" not in dim_info[d]:
-                            dim_info[d]["sizes"] = []
-                        if "starts" not in dim_info[d]:
-                            dim_info[d]["starts"] = []
-                        # dim_info[d]['sizes'].append(arr_components['sizes'])
-                        # This is to prevent the line 141 below triggering again.
-                        # dim_info[d]['starts'].append(arr_components['starts'])
-                else:
-                    if is_aggregated and (
-                        dim_info[d] != {} or isinstance(dim_info[d], list)
-                    ):
-                        if not isinstance(dim_info[d], list):
-                            dim_info[d] = [dim_info[d]]
-                        dim_info[d].append(new_info)
+                ## Accumulate dimension info
+                fcoord = []
+                first_time = x == 0
+                for d in all_dims:
+                    if dim_info[d] == {} and not first_time:
+                        raise ValueError(
+                            f'Files contain differing numbers of dimensions. "{d}"'
+                            "appears to not be present in all files."
+                        )
+
+                    new_info, arr_components = self._collect_dim_info(
+                        ds,
+                        d,
+                        pure_dimensions,
+                        coord_variables,
+                        agg_dims=agg_dims,
+                        first_time=first_time,
+                        prime_unit=prime_units.get(d, None),
+                        prime_calendar=prime_calendars.get(d, None),
+                    )
+
+                    if new_info["type"] == "coord":
+                        # Only coordinate dimensions can have attributes
+                        dim_info = self._update_info(ds[d], dim_info, new_info)
+                        if is_aggregated:
+                            if "sizes" not in dim_info[d]:
+                                dim_info[d]["sizes"] = []
+                            if "starts" not in dim_info[d]:
+                                dim_info[d]["starts"] = []
+                            # dim_info[d]['sizes'].append(arr_components['sizes'])
+                            # This is to prevent the line 141 below triggering again.
+                            # dim_info[d]['starts'].append(arr_components['starts'])
                     else:
-                        dim_info[d] = new_info
+                        if is_aggregated and (
+                            dim_info[d] != {} or isinstance(dim_info[d], list)
+                        ):
+                            if not isinstance(dim_info[d], list):
+                                dim_info[d] = [dim_info[d]]
+                            dim_info[d].append(new_info)
+                        else:
+                            dim_info[d] = new_info
 
-                if arr_components is not None:
-                    if first_time:
-                        prime_units[d] = None
-                        prime_calendars[d] = None
-                        if hasattr(ds[d], "units"):
-                            prime_units[d] = ds[d].units
+                    if arr_components is not None:
+                        if first_time:
+                            prime_units[d] = None
+                            prime_calendars[d] = None
+                            if hasattr(ds[d], "units"):
+                                prime_units[d] = ds[d].units
 
-                        if hasattr(ds[d], "calendar"):
-                            prime_calendars[d] = ds[d].calendar
+                            if hasattr(ds[d], "calendar"):
+                                prime_calendars[d] = ds[d].calendar
 
-                        for attr in arr_components.keys():
-                            dim_info[d][attr] = [arr_components[attr]]
-                    else:
-                        if arr_components["starts"] not in dim_info[d]["starts"]:
-                            dim_info[d]["starts"] += [arr_components["starts"]]
-                            dim_info[d]["sizes"] += [arr_components["sizes"]]
-                            dim_info[d]["arrays"] += [arr_components["arrays"]]
+                            for attr in arr_components.keys():
+                                dim_info[d][attr] = [arr_components[attr]]
+                        else:
+                            if arr_components["starts"] not in dim_info[d]["starts"]:
+                                dim_info[d]["starts"] += [arr_components["starts"]]
+                                dim_info[d]["sizes"] += [arr_components["sizes"]]
+                                dim_info[d]["arrays"] += [arr_components["arrays"]]
 
-                    fcoord.append(arr_components["starts"].item())
+                        fcoord.append(arr_components["starts"].item())
 
             ## Accumulate var_info
             for v in variables:

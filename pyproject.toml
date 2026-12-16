@@ -37,8 +37,7 @@ classifiers = [
 
 [tool.poetry]
 packages = [{ include = "cfapyx" }]
-exclude = ["cfapyx/tests"]
-include = [{ path = "cfapyx/tests", format = "sdist" }]
+exclude = ["cfapyx/tests/test_space", "cfapyx/tests/test_space/**"]
 
 [tool.poetry.group.dev.dependencies]
 poetry = "^2"
@@ -47,10 +46,11 @@ sphinx-rtd-theme = "^3.0.2"
 
 [tool.poetry.group.test.dependencies]
 pytest = "^7"
+pooch = ">=1.8.0"
 ruff = "^0.16.3"
 pre-commit = "^4.6.2"
 
-[tool.poetry.plugins."xarray.backends"]
+[project.entry-points."xarray.backends"]
 CFA = "cfapyx.backend:CFANetCDFBackendEntrypoint"
 
 [build-system]

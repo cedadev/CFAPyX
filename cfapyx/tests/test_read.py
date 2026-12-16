@@ -11,11 +11,10 @@ import xarray as xr
 
 from cfapyx import CFANetCDF
 from cfapyx.filehandlers import NumpyDatasetHandler
+from cfapyx.tests.data import LEGACY_FRAGMENT_PREFIX, fetch_testrain_dataset
 from cfapyx.utils import set_verbose
 
 set_verbose(2)
-
-TESTDIR = "cfapyx/tests/test_space"
 
 
 def _build_cfa_with_time_bnds(
@@ -66,55 +65,65 @@ def _build_cfa_with_time_bnds(
 
 
 class TestCFARead:
-    def test_cfa_pure(self, testdir=TESTDIR):
-
-        FILE = f"{testdir}/testrain.nca"
+    def test_cfa_pure(self, testrain_dataset=None):
+        nca_file, cache_dir = (
+            testrain_dataset
+            if testrain_dataset is not None
+            else fetch_testrain_dataset()
+        )
 
         # Local testing: Add CFAPyX before tests
         try:
-            ds = xr.open_dataset(FILE, engine="CFA")
+            ds = xr.open_dataset(
+                nca_file,
+                engine="CFA",
+                cfa_options={"substitutions": {LEGACY_FRAGMENT_PREFIX: cache_dir}},
+            )
         except Exception as err:
             assert isinstance(err, ImportError)
             print("Integration tests: Read(pure) - skipped")
             return
 
-        ## Test global dataset
-        assert not hasattr(ds, "address")
-        assert not hasattr(ds, "shape")
-        assert not hasattr(ds, "location")
+        try:
+            ## Test global dataset
+            assert not hasattr(ds, "address")
+            assert not hasattr(ds, "shape")
+            assert not hasattr(ds, "location")
 
-        assert "p" in ds
-        assert ds["p"].shape == (20, 180, 360)
+            assert "p" in ds
+            assert ds["p"].shape == (20, 180, 360)
 
-        # Using selection with lat/lon values NOT index values
-        p_sel = ds["p"].isel(
-            time=slice(0, 3), latitude=slice(140, 145), longitude=slice(90, 100)
-        )
+            # Using selection with lat/lon values NOT index values
+            p_sel = ds["p"].isel(
+                time=slice(0, 3), latitude=slice(140, 145), longitude=slice(90, 100)
+            )
 
-        assert p_sel.shape == (3, 5, 10)
-        assert not hasattr(p_sel, "aggregated_data")
-        assert not hasattr(p_sel, "aggregated_dimensions")
-        p_mean = p_sel.mean(dim="time")
+            assert p_sel.shape == (3, 5, 10)
+            assert not hasattr(p_sel, "aggregated_data")
+            assert not hasattr(p_sel, "aggregated_dimensions")
+            p_mean = p_sel.mean(dim="time")
 
-        assert p_mean.shape == (5, 10)
-        assert abs(p_mean[0][0].to_numpy() - 0.635366) < 0.01, "Pure Data Invalid"
+            assert p_mean.shape == (5, 10)
+            assert abs(p_mean[0][0].to_numpy() - 0.635366) < 0.01, "Pure Data Invalid"
 
-        p_value = p_sel.mean()
+            p_value = p_sel.mean()
 
-        assert p_value.shape == ()
-        assert abs(p_value.to_numpy() - 0.511954) < 0.01, "Pure Data Invalid"
+            assert p_value.shape == ()
+            assert abs(p_value.to_numpy() - 0.511954) < 0.01, "Pure Data Invalid"
 
-        p_indexed = ds["p"].isel(
-            time=5, latitude=slice(140, 145), longitude=slice(90, 100)
-        )
+            p_indexed = ds["p"].isel(
+                time=5, latitude=slice(140, 145), longitude=slice(90, 100)
+            )
 
-        assert p_indexed.shape == (5, 10), "Single Indexing Shape Failed"
-        assert p_indexed.dims == ("latitude", "longitude"), (
-            "Single Indexing Dims Failed"
-        )
+            assert p_indexed.shape == (5, 10), "Single Indexing Shape Failed"
+            assert p_indexed.dims == ("latitude", "longitude"), (
+                "Single Indexing Dims Failed"
+            )
 
-        p_data = p_indexed.to_numpy()
-        assert p_data.shape == (5, 10), "Single Indexing Data Shape Failed"
+            p_data = p_indexed.to_numpy()
+            assert p_data.shape == (5, 10), "Single Indexing Data Shape Failed"
+        finally:
+            ds.close()
 
         print("Integration tests: Read(pure) - complete")
 

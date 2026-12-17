@@ -4,6 +4,7 @@ __copyright__ = "Copyright 2024 United Kingdom Research and Innovation"
 
 import logging
 import re
+from contextlib import contextmanager
 
 import netCDF4
 import numpy as np
@@ -14,6 +15,7 @@ from xarray.core.utils import FrozenDict
 from xarray.core.variable import Variable
 
 from cfapyx.decoder import get_fragment_extents, get_fragment_positions
+from cfapyx.filehandlers import GLOBAL_LOCK
 from cfapyx.group import CFAGroupWrapper
 from cfapyx.utils import CONVENTIONS, logstream
 from cfapyx.wrappers import FragmentArrayWrapper
@@ -37,6 +39,21 @@ class CFADataStore(NetCDF4DataStore):
     """
 
     wrapper = FragmentArrayWrapper
+
+    @classmethod
+    def open(cls, filename, *args, lock=None, **kwargs):
+        if lock is None:
+            lock = GLOBAL_LOCK
+        return super().open(filename, *args, lock=lock, **kwargs)
+
+    @contextmanager
+    def _optional_lock(self, needs_lock: bool):
+        if needs_lock:
+            active_lock = getattr(self, "lock", None) or GLOBAL_LOCK
+            with active_lock:
+                yield
+        else:
+            yield
 
     @property
     def mask_and_scale(self):
@@ -111,9 +128,9 @@ class CFADataStore(NetCDF4DataStore):
         Fetch the global or group dataset from the Datastore Caching Manager (NetCDF4)
         """
         with self._manager.acquire_context(needs_lock) as root:
-            ds = CFAGroupWrapper.open(root, self._group, self._mode)
-
-        self.conventions = ds.Conventions
+            with self._optional_lock(needs_lock):
+                ds = CFAGroupWrapper.open(root, self._group, self._mode)
+                self.conventions = ds.Conventions
 
         return ds
 
@@ -273,46 +290,50 @@ class CFADataStore(NetCDF4DataStore):
 
     # Public class methods
 
-    def perform_decoding(self, array_shape, agg_data):
+    def perform_decoding(self, array_shape, agg_data, needs_lock: bool = True):
         """
         Public method ``perform_decoding`` involves extracting the aggregated
         information parameters and assembling the required information for actual
         decoding.
         """
+        with self._optional_lock(needs_lock):
+            ds = self._acquire(needs_lock=False)
 
-        # If not raised an error in checking, we can continue.
-        self._check_applied_conventions(agg_data)
+            # If not raised an error in checking, we can continue.
+            self._check_applied_conventions(agg_data)
 
-        cformat = ""
-        value = None
-        if self._internal_convention == "beta":
-            # Beta Version (Earliest)
-            shape = self.ds.variables[agg_data["location"]]
-            location = self.ds.variables[agg_data["file"]]
-            cformat = self.ds.variables[agg_data["format"]]
-        else:
-            conventions = CONVENTIONS[self._internal_convention]
-            shape = self.ds.variables[agg_data[conventions[0]]]
-
-            if self._internal_convention == "secondary":
-                value = self.ds.variables[agg_data["unique_values"]]
+            address = None
+            location = None
+            cformat = ""
+            value = None
+            if self._internal_convention == "beta":
+                # Beta Version (Earliest)
+                shape = ds.variables[agg_data["location"]]
+                location = ds.variables[agg_data["file"]]
+                cformat = ds.variables[agg_data["format"]]
             else:
-                location = self.ds.variables[agg_data[conventions[1]]]
-                address = self.ds.variables[agg_data[conventions[2]]]
-                if "value" in agg_data:
-                    value = self.ds.variables[agg_data["value"]]
-        subs = {}
+                conventions = CONVENTIONS[self._internal_convention]
+                shape = ds.variables[agg_data[conventions[0]]]
 
-        return self._perform_decoding(
-            shape,
-            address,
-            location,
-            array_shape,
-            cformat=cformat,
-            value=value,
-            substitutions=xarray_subs | subs,
-        )
-        # Combine substitutions with known defaults for using in xarray.
+                if self._internal_convention == "secondary":
+                    value = ds.variables[agg_data["unique_values"]]
+                else:
+                    location = ds.variables[agg_data[conventions[1]]]
+                    address = ds.variables[agg_data[conventions[2]]]
+                    if "value" in agg_data:
+                        value = ds.variables[agg_data["value"]]
+            subs = {}
+
+            return self._perform_decoding(
+                shape,
+                address,
+                location,
+                array_shape,
+                cformat=cformat,
+                value=value,
+                substitutions=xarray_subs | subs,
+            )
+            # Combine substitutions with known defaults for using in xarray.
 
     def get_variables(self):
         """
@@ -327,44 +348,59 @@ class CFADataStore(NetCDF4DataStore):
                         and methods to fetch those variables, depending on if those
                         variables are standard NetCDF4 or CFA Aggregated variables.
         """
+        with self._optional_lock(True):
+            ds = self._acquire(needs_lock=False)
+            if not self._decode_cfa:
+                var_items = list(ds.variables.items())
+            else:
+                # Determine CFA-aggregated variables
+                all_vars, real_vars = {}, {}
+                fragment_array_vars = []
 
-        if not self._decode_cfa:
-            return FrozenDict(
-                (k, self.open_variable(k, v)) for k, v in self.ds.variables.items()
-            )
+                ## Ignore variables in the set of standardised terms.
+                for avar, nc_var in ds.variables.items():
+                    cfa = False
+                    ## CF-Compliant method of identifying aggregated variables.
+                    if hasattr(nc_var, "aggregated_dimensions"):
+                        cfa = True
 
-        # Determine CFA-aggregated variables
-        all_vars, real_vars = {}, {}
+                        agg_data = nc_var.aggregated_data.split(" ")
 
-        fragment_array_vars = []
+                        for vname in agg_data:
+                            fragment_array_vars += re.split(": | ", vname)
 
-        ## Ignore variables in the set of standardised terms.
-        for avar in self.ds.variables.keys():
-            cfa = False
-            ## CF-Compliant method of identifying aggregated variables.
-            if hasattr(self.ds.variables[avar], "aggregated_dimensions"):
-                cfa = True
+                    all_vars[avar] = (nc_var, cfa)
 
-                agg_data = self.ds.variables[avar].aggregated_data.split(" ")
+                # Ignore fragment array variables at this stage of decoding.
+                for var in all_vars.keys():
+                    if var not in fragment_array_vars:
+                        real_vars[var] = all_vars[var]
+                var_items = list(real_vars.items())
 
-                for vname in agg_data:
-                    fragment_array_vars += re.split(": | ", vname)
-
-            all_vars[avar] = (self.ds.variables[avar], cfa)
-
-        # Ignore fragment array variables at this stage of decoding.
-        for var in all_vars.keys():
-            if var not in fragment_array_vars:
-                real_vars[var] = all_vars[var]
-
-        return FrozenDict((k, self.open_variable(k, v)) for k, v in real_vars.items())
+        return FrozenDict((k, self.open_variable(k, v)) for k, v in var_items)
 
     def get_attrs(self):
         """
         Produce the FrozenDict of attributes from the ``NetCDF4.Dataset`` or
         ``CFAGroupWrapper`` in the case of using a group or nested group tree.
         """
-        return FrozenDict((k, self.ds.getncattr(k)) for k in self.ds.ncattrs())
+        with self._optional_lock(True):
+            ds = self._acquire(needs_lock=False)
+            return FrozenDict((k, ds.getncattr(k)) for k in ds.ncattrs())
+
+    def get_dimensions(self):
+        with self._optional_lock(True):
+            ds = self._acquire(needs_lock=False)
+            return FrozenDict((k, len(v)) for k, v in ds.dimensions.items())
+
+    def get_encoding(self):
+        with self._optional_lock(True):
+            ds = self._acquire(needs_lock=False)
+            return {
+                "unlimited_dims": {
+                    k for k, v in ds.dimensions.items() if v.isunlimited()
+                }
+            }
 
     def open_variable(self, name: str, var):
         """
@@ -389,7 +425,7 @@ class CFADataStore(NetCDF4DataStore):
             variable = self.open_store_variable(name, var)
         return variable
 
-    def open_cfa_variable(self, name: str, var):
+    def open_cfa_variable(self, name: str, var, needs_lock: bool = True):
         """
         Open a CFA Aggregated variable with the correct parameters to create an
         Xarray ``Variable`` instance.
@@ -406,29 +442,46 @@ class CFADataStore(NetCDF4DataStore):
                             ``FragmentArrayWrapper`` which is indexed by Xarray's
                             ``LazilyIndexedArray`` class.
         """
+        with self._optional_lock(needs_lock):
+            ds = self._acquire(needs_lock=False)
+            real_dims = {
+                d: ds.dimensions[d].size for d in var.aggregated_dimensions.split(" ")
+            }
+            agg_data = self._decode_feature_data(var.aggregated_data)
 
-        real_dims = {
-            d: self.ds.dimensions[d].size for d in var.aggregated_dimensions.split(" ")
-        }
-        agg_data = self._decode_feature_data(var.aggregated_data)
+            ## Array Metadata
+            dimensions = tuple(real_dims.keys())
+            array_shape = tuple(real_dims.values())
 
-        ## Array Metadata
-        dimensions = tuple(real_dims.keys())
-        array_shape = tuple(real_dims.values())
+            fragment_info, fragment_space = self.perform_decoding(
+                array_shape, agg_data, needs_lock=False
+            )
 
-        fragment_info, fragment_space = self.perform_decoding(array_shape, agg_data)
+            units = ""
+            if hasattr(var, "units"):
+                units = getattr(var, "units")
+            if hasattr(var, "aggregated_units"):
+                units = getattr(var, "aggregated_units")
 
-        units = ""
-        if hasattr(var, "units"):
-            units = getattr(var, "units")
-        if hasattr(var, "aggregated_units"):
-            units = getattr(var, "aggregated_units")
+            ## Get non-aggregated attributes.
+            attributes = {}
+            for k in var.ncattrs():
+                if "aggregated" not in k:
+                    attributes[k] = var.getncattr(k)
 
-        ## Get non-aggregated attributes.
-        attributes = {}
-        for k in var.ncattrs():
-            if "aggregated" not in k:
-                attributes[k] = var.getncattr(k)
+            var_dtype = var.dtype
+            is_enum = isinstance(var.datatype, netCDF4.EnumType)
+            enum_meta = (
+                {
+                    "enum": var.datatype.enum_dict,
+                    "enum_name": var.datatype.name,
+                }
+                if is_enum
+                else None
+            )
+            filters = var.filters()
+            chunking = var.chunking()
+            var_dimensions = var.dimensions
 
         ## Array-like object
         data = indexing.LazilyIndexedArray(
@@ -437,7 +490,7 @@ class CFADataStore(NetCDF4DataStore):
                 fragment_space,
                 shape=array_shape,
                 units=units,
-                dtype=var.dtype,
+                dtype=var_dtype,
                 cfa_options=self.cfa_options,
                 named_dims=dimensions,
                 mask_and_scale=self.mask_and_scale,
@@ -445,24 +498,19 @@ class CFADataStore(NetCDF4DataStore):
         )
 
         encoding = {}
-        if isinstance(var.datatype, netCDF4.EnumType):
+        if is_enum:
             encoding["dtype"] = np.dtype(
                 data.dtype,
-                metadata={
-                    "enum": var.datatype.enum_dict,
-                    "enum_name": var.datatype.name,
-                },
+                metadata=enum_meta,
             )
         else:
-            encoding["dtype"] = var.dtype
+            encoding["dtype"] = var_dtype
 
         if data.dtype.kind == "S" and "_FillValue" in attributes:
             attributes["_FillValue"] = np.bytes_(attributes["_FillValue"])
 
-        filters = var.filters()
         if filters is not None:
             encoding.update(filters)
-        chunking = var.chunking()
         if chunking is not None:
             if chunking == "contiguous":
                 encoding["contiguous"] = True
@@ -470,7 +518,7 @@ class CFADataStore(NetCDF4DataStore):
             else:
                 encoding["contiguous"] = False
                 encoding["chunksizes"] = tuple(chunking)
-                encoding["preferred_chunks"] = dict(zip(var.dimensions, chunking))
+                encoding["preferred_chunks"] = dict(zip(var_dimensions, chunking))
         # TODO: figure out how to round-trip "endian-ness" without raising
         # warnings from netCDF4
         # encoding['endian'] = var.endian()
